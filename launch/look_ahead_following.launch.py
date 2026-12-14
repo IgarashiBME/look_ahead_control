@@ -85,6 +85,10 @@ def generate_launch_description():
         DeclareLaunchArgument('cmd_vel_speed', default_value='0.5'),
         DeclareLaunchArgument('cmd_vel_steer_scale', default_value='0.002'),
         DeclareLaunchArgument('cmd_vel_pivot_rate', default_value='0.5'),
+        # Backward driving (differential output only; 0.0 keeps forward only)
+        DeclareLaunchArgument('allow_backward', default_value='0.0'),
+        DeclareLaunchArgument('direction_hysteresis', default_value='15.0'),
+        DeclareLaunchArgument('backward_scale', default_value='1.0'),
 
         # Other parameters
         DeclareLaunchArgument('odom_source', default_value='gnss'),
@@ -133,6 +137,10 @@ def generate_launch_description():
                 'cmd_vel_speed': LaunchConfiguration('cmd_vel_speed'),
                 'cmd_vel_steer_scale': LaunchConfiguration('cmd_vel_steer_scale'),
                 'cmd_vel_pivot_rate': LaunchConfiguration('cmd_vel_pivot_rate'),
+                'allow_backward': LaunchConfiguration('allow_backward'),
+                'direction_hysteresis':
+                    LaunchConfiguration('direction_hysteresis'),
+                'backward_scale': LaunchConfiguration('backward_scale'),
                 'odom_source': LaunchConfiguration('odom_source'),
             }],
             output='screen',

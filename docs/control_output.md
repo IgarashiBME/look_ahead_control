@@ -60,6 +60,26 @@ mavlink_ros2_bridge の paramEntries に登録済み。
 | `left_motor_reverse` | 0.0 | 0.0=通常, 1.0=differential時の左モーター出力を反転 |
 | `right_motor_reverse` | 0.0 | 0.0=通常, 1.0=differential時の右モーター出力を反転 |
 
+### 後退走行パラメータ
+
+launch 引数（ROS パラメータ）のみで、QGC には公開しない。機体ごとの設定として起動時に与える。
+
+| パラメータ | デフォルト | 説明 |
+|---|---|---|
+| `allow_backward` | 0.0 | 1.0=後退走行を許可。`driver_mix=0`（differential）のときのみ有効 |
+| `direction_hysteresis` | 15.0 | 前進⇔後退を切り替えるヨー誤差の差 (度) |
+| `backward_scale` | 1.0 | 後退時の出力倍率（`throttle_range` に乗算） |
+
+- 車体前方・後方それぞれの目標方向とのヨー誤差を毎周期計算し、誤差の小さい側へ走る。
+  ただし、反対側の誤差が現在側より `direction_hysteresis` 以上小さいときだけ切り替える
+  （目標が真横付近のときの前後進の振動を防ぐ）。
+- 切り替え時は D 項の前回値をリセットする。CTE の P/I 項は前後進で同じ符号のまま有効。
+- `/rc_pwm` の `[L, R]` は後退時も「上から見た回転方向」の意味を保つ
+  （`R > L` で反時計回り）。旋回指令の意味が後退時に逆になる機体（AJK など）は、
+  ドライバ側で変換する。
+- passthrough（`driver_mix=1`）や舵（ch3）は後退時に舵の効きが逆になるため、許可しない。
+- AUTO+ARM 以外では前進状態に戻す。
+
 ## ミキシングモード
 
 ### differential モード (driver_mix=0.0)

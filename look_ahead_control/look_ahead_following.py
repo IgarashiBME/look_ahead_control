@@ -24,6 +24,8 @@ from bme_common_msgs.msg import ControlParams
 from bme_common_msgs.msg import GnssSolution
 from bme_common_msgs.msg import MavModes
 
+from look_ahead_control.direction import choose_backward
+
 from tf_transformations import quaternion_from_euler
 from tf_transformations import euler_from_quaternion
 from tf_transformations import quaternion_multiply
@@ -61,6 +63,7 @@ class LookAheadFollowing(Node):
         self.ch2_pwm = 1500
         self.ch3_pwm = 1500
         self.cte_integral = 0.0
+        self.moving_backward = False
         self.itow = 0.0
         self.rtk_status = 0
         self.movingbase_status = 0
@@ -107,6 +110,9 @@ class LookAheadFollowing(Node):
         self.declare_parameter('gnss_ofs_left', 0.0)
         self.declare_parameter('gnss_ofs_up', 0.0)
         self.declare_parameter('gnss_ofs_yaw', 0.0)
+        self.declare_parameter('allow_backward', 0.0)
+        self.declare_parameter('direction_hysteresis', 15.0)
+        self.declare_parameter('backward_scale', 1.0)
         self.declare_parameter('odom_source', 'odom')
 
         # Subscribers — select odometry source by parameter
@@ -485,6 +491,7 @@ class LookAheadFollowing(Node):
                     or self.waypoint_total_seq == 0:
                 seq = 1
                 self.cte_integral = 0.0
+                self.moving_backward = False
                 self.get_logger().info(
                     "mission_checker", throttle_duration_sec=1.0)
                 rate.sleep()
@@ -496,6 +503,7 @@ class LookAheadFollowing(Node):
             if self.base_mode != ARDUPILOT_AUTO_BASE \
                     or self.custom_mode != ARDUPILOT_AUTO_CUSTOM:
                 self.cte_integral = 0.0
+                self.moving_backward = False
                 self.get_logger().info(
                     "mission_start_checker", throttle_duration_sec=1.0)
                 rate.sleep()
@@ -597,15 +605,37 @@ class LookAheadFollowing(Node):
                 f" yaw={euler_from_quaternion(front_q)[2]/np.pi*180:.1f}"
                 f" tf_ang={tf_angle/np.pi*180:.1f}",
                 throttle_duration_sec=0.5)
-            if abs(front_relative_bearing) >= abs(rear_relative_bearing):
+            # Backward driving only with differential output: in passthrough
+            # (steering servo / rudder) the steering effect reverses when
+            # backing up, which this controller does not model.
+            allow_backward = self._get_double_param('allow_backward') >= 0.5
+            if allow_backward and self._get_double_param('driver_mix') >= 0.5:
+                self.get_logger().warn(
+                    'allow_backward ignored: requires driver_mix=0',
+                    throttle_duration_sec=5.0)
+                allow_backward = False
+            backward = choose_backward(
+                front_relative_bearing, rear_relative_bearing,
+                self.moving_backward, allow_backward,
+                self._get_double_param('direction_hysteresis'))
+            if backward:
                 relative_bearing = rear_relative_bearing
-                translation = BACKWARD_CONST
-            elif abs(front_relative_bearing) < abs(rear_relative_bearing):
+            else:
                 relative_bearing = front_relative_bearing
+            if backward != self.moving_backward:
+                # The heading error jumps by up to 180 deg: restart the D term
+                self.prev_relative_bearing = relative_bearing
+                self.moving_backward = backward
+                direction = 'backward' if backward else 'forward'
+                self.get_logger().info(
+                    f'direction: {direction}'
+                    f' (front={front_relative_bearing:.1f}'
+                    f' rear={rear_relative_bearing:.1f})')
+            if backward:
+                translation = BACKWARD_CONST * max(
+                    0.0, self._get_double_param('backward_scale'))
+            else:
                 translation = FORWARD_CONST
-
-            relative_bearing = front_relative_bearing
-            translation = FORWARD_CONST
 
             # calculate the steering value
             cross_track_error = -pose_y_tf
