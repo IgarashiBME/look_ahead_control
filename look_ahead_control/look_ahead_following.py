@@ -5,12 +5,15 @@ Ported from references/qgc_look_ahead.py (ROS1).
 """
 
 import os
+import signal
 import threading
 
 import numpy as np
 import rclpy
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
+from rclpy.signals import SignalHandlerOptions
 
 from pyproj import Proj
 
@@ -66,6 +69,11 @@ class LookAheadFollowing(Node):
         self.movingbase_status = 0
         self.requested_mission_seq = None
         self.mission_seq_lock = threading.Lock()
+
+        # Shutdown request from SIGINT/SIGTERM (see main()). The control
+        # loop's Rate is kept so the request can wake a pending sleep.
+        self._stop_requested = threading.Event()
+        self._rate = None
 
         # mav_modes
         self.mission_start = False
@@ -475,11 +483,35 @@ class LookAheadFollowing(Node):
         self.ch2_pwm = ch2_pwm
         self.ch3_pwm = ch3_pwm
 
+    def request_stop(self):
+        """Ask the control loop to exit; safe to call from a signal handler."""
+        self._stop_requested.set()
+        rate = self._rate
+        if rate is not None:
+            # Wakes a pending sleep even when the clock no longer advances
+            # (e.g. /clock stopped in simulation).
+            rate.destroy()
+
+    def _running(self):
+        return rclpy.ok() and not self._stop_requested.is_set()
+
+    def _sleep(self, rate):
+        """Sleep one control period unless a stop has been requested."""
+        if self._stop_requested.is_set():
+            return
+        try:
+            rate.sleep()
+        except RuntimeError:
+            # request_stop() destroyed the Rate while we were about to sleep.
+            if not self._stop_requested.is_set():
+                raise
+
     def loop(self):
         rate = self.create_rate(FREQUENCY)
+        self._rate = rate
         seq = 1
 
-        while rclpy.ok():
+        while self._running():
             # mission checker
             if self.waypoint_total_seq != len(self.waypoint_seq) \
                     or self.waypoint_total_seq == 0:
@@ -487,7 +519,7 @@ class LookAheadFollowing(Node):
                 self.cte_integral = 0.0
                 self.get_logger().info(
                     "mission_checker", throttle_duration_sec=1.0)
-                rate.sleep()
+                self._sleep(rate)
                 continue
 
             seq = self.consume_requested_mission_seq(seq)
@@ -498,7 +530,7 @@ class LookAheadFollowing(Node):
                 self.cte_integral = 0.0
                 self.get_logger().info(
                     "mission_start_checker", throttle_duration_sec=1.0)
-                rate.sleep()
+                self._sleep(rate)
                 continue
 
             # if a specific variable exists, proceed
@@ -509,7 +541,7 @@ class LookAheadFollowing(Node):
             except AttributeError as e:
                 self.get_logger().warn(
                     f"AttributeError: {e}", throttle_duration_sec=1.0)
-                rate.sleep()
+                self._sleep(rate)
                 continue
 
             # get the parameters of look-ahead control
@@ -695,7 +727,7 @@ class LookAheadFollowing(Node):
             if seq >= len(self.waypoint_x):
                 self.get_logger().info("mission_end — waiting for disarm")
                 # Send stop + disarm trigger until bridge confirms disarm
-                while rclpy.ok():
+                while self._running():
                     # Neutral PWM
                     pwm_center = int(self.get_parameter(
                         'pwm_center').get_parameter_value().double_value)
@@ -717,7 +749,7 @@ class LookAheadFollowing(Node):
                     # Wait until bridge publishes disarmed state
                     if self.base_mode != ARDUPILOT_AUTO_BASE:
                         break
-                    rate.sleep()
+                    self._sleep(rate)
 
                 # Reset bridge current_seq to avoid immediate re-disarm
                 auto_log_msg = AutoLog()
@@ -730,16 +762,26 @@ class LookAheadFollowing(Node):
                 seq = 1
                 continue
 
-            rate.sleep()
+            self._sleep(rate)
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    # Handle SIGINT/SIGTERM here instead of in rclpy: rclpy's handler shuts
+    # the context down without waking the control loop's Rate, so the
+    # process hung on SIGTERM (systemd stop) until it was killed.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = LookAheadFollowing()
 
+    def handle_signal(signum, frame):
+        node.request_stop()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
     # Spin in a separate thread to process subscription callbacks
-    spin_thread = threading.Thread(
-        target=rclpy.spin, args=(node,), daemon=True)
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
 
     try:
@@ -748,6 +790,8 @@ def main(args=None):
         pass
     finally:
         node.get_logger().info("shutdown")
+        executor.shutdown(timeout_sec=1.0)
+        spin_thread.join(timeout=1.0)
         node.destroy_node()
         rclpy.try_shutdown()
 

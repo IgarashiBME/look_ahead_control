@@ -4,10 +4,14 @@ from datetime import datetime
 import os
 import signal
 import subprocess
+import threading
 
 from bme_common_msgs.msg import MavModes
 import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 
 ARDUPILOT_AUTO_BASE = 217
 ARDUPILOT_AUTO_CUSTOM = 10
@@ -88,14 +92,33 @@ class RosbagRecorder(Node):
 
 
 def main(args=None):
-    """Entry point."""
-    rclpy.init(args=args)
+    """
+    Entry point.
+
+    SIGINT/SIGTERM are handled here so that a repeated signal (launch
+    forwards Ctrl+C on top of the terminal's own) cannot kill the node
+    before destroy_node() stops a running ``ros2 bag record``, which runs
+    in its own session and would otherwise keep recording.
+    """
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = RosbagRecorder()
+    stop = threading.Event()
+
+    def handle_signal(signum, frame):
+        stop.set()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
+        while rclpy.ok() and not stop.is_set():
+            executor.spin_once(timeout_sec=0.1)
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        executor.shutdown(timeout_sec=1.0)
         node.destroy_node()
         rclpy.try_shutdown()
 
